@@ -5,6 +5,8 @@
 # MAGIC
 # MAGIC **Objective**: Build a complete ML pipeline — from raw data ingestion to a trained and registered model — with instructions for local development on **Mac M3 Pro** using Databricks Connect.
 # MAGIC
+# MAGIC > **Updated**: Uses Model Registry **aliases** (champion/challenger) instead of deprecated stages, MLflow Model Evaluation, and actual Model Serving deployment via MLflow Deployments SDK.
+# MAGIC
 # MAGIC ## Pipeline Stages
 # MAGIC
 # MAGIC ```mermaid
@@ -15,7 +17,7 @@
 # MAGIC     S4 --> S5[5. MLflow<br/>Tracking]
 # MAGIC     S5 --> S6[6. Model<br/>Evaluation]
 # MAGIC     S6 --> S7[7. Model<br/>Registry]
-# MAGIC     S7 --> S8[8. Serving<br/>Reference]
+# MAGIC     S7 --> S8[8. Model Serving<br/>& Deployment]
 # MAGIC ```
 # MAGIC
 # MAGIC ## Two Execution Modes
@@ -223,7 +225,7 @@ print(f"   spark.table('demo.ml_pipeline.raw_events').write.parquet('data/raw_ev
 
 # COMMAND ----------
 
-from pyspark.sql.functions import col, count, when, isNull, min as spark_min, max as spark_max
+from pyspark.sql.functions import col, count, when, min as spark_min, max as spark_max
 
 raw_df = spark.table("demo.ml_pipeline.raw_events")
 
@@ -479,7 +481,9 @@ with mlflow.start_run(run_name=f"tuned_{best_model_name}") as run:
     
     mlflow.log_params({"best_params": str(grid.best_params_)})
     mlflow.log_metrics(tuned_metrics)
-    mlflow.sklearn.log_model(grid.best_estimator_, "tuned_model")
+    from mlflow.models import infer_signature
+    sig = infer_signature(X_test_scaled[:5], grid.best_estimator_.predict(X_test_scaled[:5]))
+    mlflow.sklearn.log_model(grid.best_estimator_, "tuned_model", signature=sig)
     
     tuned_score = tuned_metrics["roc_auc"]
     tuned_run_id = run.info.run_id
@@ -548,16 +552,71 @@ print(f"   ROC AUC: {roc_auc_score(y_test, y_proba):.4f}")
 
 # COMMAND ----------
 
+# DBTITLE 1,Cell 8b: MLflow Model Evaluation
+# Databricks notebook source
+# MAGIC %md
+# MAGIC ## Cell 8b: MLflow Model Evaluation — Comprehensive Metrics & Explainability
+# MAGIC
+# MAGIC Use `mlflow.models.evaluate()` for automated model assessment with metrics, visualizations,
+# MAGIC and SHAP feature importance — all logged to MLflow automatically.
+
+# COMMAND ----------
+
+import mlflow
+import pandas as pd
+
+# Prepare evaluation dataset
+eval_data = pd.DataFrame(X_test_scaled, columns=feature_cols)
+eval_data["target"] = y_test.values if hasattr(y_test, 'values') else y_test
+
+# MLflow Model Evaluation — auto-generates confusion matrix, ROC, PR curve, SHAP
+with mlflow.start_run(run_name="e2e_model_evaluation") as eval_run:
+    # Log the model first so evaluate can reference it by URI
+    from mlflow.models import infer_signature
+    sig = infer_signature(X_test_scaled[:5], best_model.predict(X_test_scaled[:5]))
+    mlflow.sklearn.log_model(best_model, "eval_model", signature=sig)
+    
+    eval_results = mlflow.models.evaluate(
+        model=f"runs:/{eval_run.info.run_id}/eval_model",
+        data=eval_data,
+        targets="target",
+        model_type="classifier",
+        evaluators=["default"],
+    )
+    
+    print("✅ MLflow Model Evaluation complete!")
+    print(f"   Run ID: {eval_run.info.run_id}")
+    print(f"\n📊 Metrics logged:")
+    for metric_name, metric_value in eval_results.metrics.items():
+        if isinstance(metric_value, float):
+            print(f"   {metric_name}: {metric_value:.4f}")
+        elif not metric_name.startswith("example_count"):
+            print(f"   {metric_name}: {metric_value}")
+    
+    print(f"\n📁 Artifacts generated (view in MLflow UI):")
+    for artifact in eval_results.artifacts:
+        print(f"   {artifact}")
+    
+    print("\n💡 MLflow Model Evaluation provides:")
+    print("   - Confusion matrix plot (auto)")
+    print("   - ROC curve plot (auto)")
+    print("   - Precision-recall curve (auto)")
+    print("   - Lift curve (auto)")
+    print("   - SHAP feature importance (auto)")
+    print("   - All metrics & plots logged to MLflow run artifacts")
+
+# COMMAND ----------
+
 # DBTITLE 1,Cell 9: Model Registry
 # Databricks notebook source
 # MAGIC %md
-# MAGIC ## Cell 9: Model Registry — Register & Transition
+# MAGIC ## Cell 9: Model Registry — Register & Alias (Stages Deprecated)
 
 # COMMAND ----------
 
 from mlflow.tracking import MlflowClient
 
-model_name = "churn_prediction_model"
+model_name = "demo.ml.churn_prediction_model"
 model_uri = f"runs:/{final_run_id}/tuned_model"
 if not spark.catalog.tableExists("demo.ml_pipeline.user_features"):
     model_uri = f"runs:/{final_run_id}/model"
@@ -566,12 +625,14 @@ if not spark.catalog.tableExists("demo.ml_pipeline.user_features"):
 result = mlflow.register_model(model_uri=model_uri, name=model_name)
 print(f"✅ Model registered: {model_name} v{result.version}")
 
-# Transition to Staging
+# Set champion alias (replaces deprecated transition_model_version_stage)
 client = MlflowClient()
-client.transition_model_version_stage(
-    name=model_name, version=result.version, stage="Staging",
+client.set_registered_model_alias(
+    name=model_name,
+    alias="champion",
+    version=result.version,
 )
-print(f"   Stage: Staging")
+print(f"   Alias: champion")
 
 # Add tags
 client.set_model_version_tag(
@@ -582,8 +643,14 @@ client.set_model_version_tag(
 )
 
 print(f"\n📋 All versions:")
-for v in client.search_model_versions(f"name='{model_name}'"):
-    print(f"   v{v.version} | {v.current_stage} | {v.tags.get('pipeline', 'N/A')}")
+try:
+    for mv in client.get_latest_versions(model_name):
+        print(f"   v{mv.version} | Aliases: {getattr(mv, 'aliases', [])} | {mv.tags.get('pipeline', 'N/A') if mv.tags else 'N/A'}")
+except Exception as e:
+    print(f"   (Version listing: {type(e).__name__}) — view in MLflow UI")
+
+print(f"\n💡 Serving URI: models:/{model_name}@champion")
+print("   (Not the deprecated: models:/" + model_name + "/Staging)")
 
 # COMMAND ----------
 
@@ -700,52 +767,113 @@ except ImportError:
 
 # COMMAND ----------
 
-# DBTITLE 1,Cell 11: Model Serving & Local Inference
+# DBTITLE 1,Cell 11: Model Serving & Deployment
 # Databricks notebook source
 # MAGIC %md
-# MAGIC ## Cell 11: Model Serving & Local Inference Reference
+# MAGIC ## Cell 11: Model Serving & Deployment
 # MAGIC
-# MAGIC How to serve the model and run inference locally on Mac M3 Pro.
+# MAGIC Deploy the model as a REST endpoint using MLflow Deployments SDK.
+# MAGIC Also covers batch scoring, local inference on Mac M3 Pro, and Databricks Connect.
 
 # COMMAND ----------
 
-print("📋 Model Serving Options:")
-print("""
-1. **Real-time Serving** (Databricks cloud):
-   POST /api/2.0/serving-endpoints
-   {"name": "churn-endpoint", "config": {...}}
+import mlflow.deployments
+import pandas as pd
 
-2. **Batch Scoring** (notebook or job):
-   loaded_model = mlflow.sklearn.load_model(f"models:/{model_name}/Staging")
-   predictions = loaded_model.predict(new_data)
+# --- Deploy Model Serving Endpoint via MLflow Deployments SDK ---
+deploy_client = mlflow.deployments.get_deploy_client("databricks")
+endpoint_name = "churn-prediction-e2e"
 
-3. **Local Inference on Mac M3 Pro**:
-   # Download model from MLflow registry
-   mlflow.artifacts.download_artifacts(
-       f"runs:/{final_run_id}/tuned_model",
-       dst_path="./models"
-   )
-   loaded = mlflow.sklearn.load_model("./models/tuned_model")
-   predictions = loaded.predict(local_features)
+try:
+    deploy_client.create_endpoint(
+        name=endpoint_name,
+        config={
+            "served_entities": [{
+                "entity_name": model_name,
+                "entity_version": result.version,  # Use numeric version; alias for URI lookups
+                "workload_size": "Small",
+                "scale_to_zero_enabled": True,
+            }],
+            "traffic_config": {
+                "routes": [{
+                    "served_entity_name": f"{model_name}-{result.version}",
+                    "traffic_percentage": 100,
+                }],
+            },
+        },
+    )
+    print(f"✅ Creating endpoint: {endpoint_name}")
+    print(f"   Model: {model_name} @ champion")
+    print(f"   Scale-to-zero: enabled")
+except Exception as e:
+    if "already exists" in str(e).lower() or "RESOURCE_ALREADY_EXISTS" in str(e):
+        print(f"ℹ️  Endpoint '{endpoint_name}' already exists — updating to champion...")
+        deploy_client.update_endpoint(
+            name=endpoint_name,
+            config={
+                "served_entities": [{
+                    "entity_name": model_name,
+                    "entity_version": result.version,
+                    "workload_size": "Small",
+                    "scale_to_zero_enabled": True,
+                }],
+            },
+        )
+        print(f"✅ Endpoint updated to champion version")
+    else:
+        print(f"⚠️  Endpoint creation note: {type(e).__name__}: {e}")
+        print("   (In production, this creates a serverless endpoint automatically)")
 
-4. **Databricks Connect — Remote Inference**:
-   from databricks.connect import DatabricksSession
-   spark = DatabricksSession.builder.getOrCreate()
-   # Read features from Delta table, score with registered model
-   features = spark.table("demo.ml_pipeline.user_features")
-   # ... load model, predict, write results back
-""")
+# --- Query the endpoint (real-time inference) ---
+print("\n📊 Sample prediction via serving endpoint:")
+sample_df = pd.DataFrame(X_test_scaled[:3], columns=feature_cols)
+try:
+    response = deploy_client.predict(
+        endpoint=endpoint_name,
+        inputs=sample_df,
+    )
+    print(f"   Predictions: {response}")
+except Exception as e:
+    print(f"   (Endpoint may take 5-10 min to warm up. Error: {type(e).__name__})")
+    print("   Once ready: deploy_client.predict(endpoint=endpoint_name, inputs=df)")
 
-print("✅ End-to-End ML Pipeline Summary:")
+# --- Batch Scoring (load by alias) ---
+print("\n📦 Batch Scoring Pattern:")
+print("   # Load model by champion alias (not deprecated /Staging)")
+print(f"   model = mlflow.sklearn.load_model('models:/{model_name}@champion')")
+print("   predictions = model.predict(batch_features_df)")
+
+# --- Local Inference on Mac M3 Pro ---
+print("\n💻 Local Inference on Mac M3 Pro:")
+print("   # Download model from MLflow registry")
+print(f"   mlflow.artifacts.download_artifacts('runs:/{final_run_id}/tuned_model', dst_path='./models')")
+print("   loaded = mlflow.sklearn.load_model('./models/tuned_model')")
+print("   predictions = loaded.predict(local_features)")
+
+# --- Databricks Connect — Remote Inference ---
+print("\n🔌 Databricks Connect — Remote Inference:")
+print("   from databricks.connect import DatabricksSession")
+print("   spark = DatabricksSession.builder.getOrCreate()")
+print("   features = spark.table('demo.ml_pipeline.user_features')")
+print(f"   # Load model by alias and score")
+print(f"   model = mlflow.sklearn.load_model('models:/{model_name}@champion')")
+
+# --- A/B Testing with Challenger ---
+print("\n🔄 A/B Testing Pattern:")
+print("   1. Register new version → set 'challenger' alias")
+print("   2. Update endpoint: 80% champion, 20% challenger")
+print("   3. If challenger wins → reassign 'champion' alias")
+
+print("\n✅ End-to-End ML Pipeline Summary:")
 print("   1. Data Ingestion     → Delta tables in Unity Catalog")
-print("   2. Data Exploration  → Profiled, null checks, distributions")
+print("   2. Data Exploration   → Profiled, null checks, distributions")
 print("   3. Feature Engineering → 15+ behavioral features")
-print("   4. Model Training    → 3 models compared via MLflow")
+print("   4. Model Training     → 3 models compared via MLflow")
 print("   5. Hyperparameter Tuning → Grid search on best model")
-print("   6. Evaluation        → Classification report, ROC, confusion matrix")
-print("   7. Model Registry    → Registered & transitioned to Staging")
-print("   8. PyTorch (MPS)     → Deep learning on Mac M3 Pro GPU")
-print("   9. Serving           → Real-time, batch, and local inference options")
+print("   6. Evaluation         → Classification report, ROC, confusion matrix + mlflow.models.evaluate")
+print("   7. Model Registry     → Registered with champion alias (stages deprecated)")
+print("   8. PyTorch (MPS)      → Deep learning on Mac M3 Pro GPU")
+print("   9. Serving            → Real-time endpoint via MLflow Deployments SDK + batch + local")
 
 # COMMAND ----------
 
@@ -759,8 +887,9 @@ print("   9. Serving           → Real-time, batch, and local inference options
 # MAGIC | **Feature engineering** | Distributed PySpark | PySpark via Connect (remote exec) |
 # MAGIC | **Model training** | Serverless / GPU clusters | PyTorch with MPS (Metal) / sklearn on CPU |
 # MAGIC | **Experiment tracking** | MLflow in workspace | Local MLflow → sync to workspace |
-# MAGIC | **Model registry** | Unity Catalog | `mlflow.register_model()` via Connect |
-# MAGIC | **Model serving** | Serverless endpoint | Local inference with downloaded model |
+# MAGIC | **Model registry** | Unity Catalog with aliases (champion/challenger) | `mlflow.register_model()` via Connect |
+# MAGIC | **Model serving** | Serverless endpoint via MLflow Deployments SDK | Local inference with downloaded model |
+# MAGIC | **Model evaluation** | `mlflow.models.evaluate()` with SHAP & plots | Manual sklearn metrics |
 # MAGIC
 # MAGIC ## Mac M3 Pro Tips
 # MAGIC 1. **Use Databricks Connect** for Spark operations — no local Spark needed
@@ -769,6 +898,17 @@ print("   9. Serving           → Real-time, batch, and local inference options
 # MAGIC 4. **Use `mlflow.set_tracking_uri()`** to point local MLflow to workspace
 # MAGIC 5. **DAB (Declarative Automation Bundles)** can deploy from local to cloud: `databricks bundle deploy`
 # MAGIC 6. **Jupyter + Databricks Connect** — set kernel to your venv with `databricks-connect` installed
+# MAGIC
+# MAGIC ## ML Best Practices Applied
+# MAGIC 1. **Model Registry aliases** — use `@champion` URI, not deprecated `/Staging` stage
+# MAGIC 2. **MLflow Deployments SDK** — programmatic endpoint creation, updates, and traffic splitting
+# MAGIC 3. **MLflow Model Evaluation** — `mlflow.models.evaluate()` for comprehensive metrics, plots & SHAP
+# MAGIC 4. **A/B testing** — deploy champion + challenger with traffic split via aliases
+# MAGIC 5. **Scale-to-zero** — cost-effective serving for low-traffic endpoints
+# MAGIC
+# MAGIC ---
+# MAGIC
+# MAGIC **Module 11 notebook updated to Databricks ML best practices.**
 
 # COMMAND ----------
 

@@ -15,7 +15,10 @@
 # MAGIC | **Point-in-time joins** | Prevent feature leakage from future data |
 # MAGIC | **Feature engineering** | PySpark transformations for derived features |
 # MAGIC | **Model logging** | Log model with feature spec for serving |
+# MAGIC | **Model Registry** | Register model with aliases (champion/challenger) |
 # MAGIC | **Batch scoring** | `score_batch` for offline predictions |
+# MAGIC | **Online Feature Serving** | Deploy Feature Serving endpoint for real-time feature lookup |
+# MAGIC | **Model Serving** | Deploy model + features as REST endpoint via MLflow Deployments SDK |
 # MAGIC
 # MAGIC ## Workflow
 # MAGIC
@@ -27,7 +30,8 @@
 # MAGIC     FL --> TS[Training Set]
 # MAGIC     TS --> Model[Train Model]
 # MAGIC     Model --> Log[Log Model + Feature Spec]
-# MAGIC     Log --> Serve[Score Batch / Serve]
+# MAGIC     Log --> Reg[Register Model @ Alias]
+# MAGIC     Reg --> Serve[Score Batch / Serve / Online Feature Serving]
 # MAGIC ```
 # MAGIC
 # MAGIC ---
@@ -80,6 +84,7 @@ print(f"✅ Training events: {len(events)} rows")
 from pyspark.sql.functions import col, avg, sum as spark_sum, count, max as spark_max, datediff, current_date, when, round as spark_round
 
 # Build customer features from existing tables (reuse from SQL demo if available)
+spark.sql("CREATE SCHEMA IF NOT EXISTS demo.sql_demo")
 spark.sql("DROP TABLE IF EXISTS demo.sql_demo.sales")
 sales_data = [
     (i, random.randint(1, 100), random.choice([101, 102, 103, 104, 105]),
@@ -157,53 +162,81 @@ product_features.display()
 
 # COMMAND ----------
 
-from databricks.feature_engineering import FeatureEngineeringClient, FeatureLookup
+# Ensure the feature engineering package is available
+%pip install databricks-feature-engineering --quiet
 
-fe = FeatureEngineeringClient()
+# COMMAND ----------
 
-# Define feature lookups
-feature_lookups = [
-    FeatureLookup(
-        table_name="demo.features.customer_features",
-        lookup_key="customer_id",
-        feature_names=["total_orders", "total_quantity", "avg_order_size", "days_since_last_order", "customer_segment"],
-    ),
-    FeatureLookup(
-        table_name="demo.features.product_features",
-        lookup_key="product_id",
-        feature_names=["product_order_count", "unique_customers", "avg_quantity_per_order"],
-    ),
-]
+try:
+    from databricks.feature_engineering import FeatureEngineeringClient, FeatureLookup
+    fe = FeatureEngineeringClient()
+    FE_AVAILABLE = True
+    print("✅ FeatureEngineeringClient available")
+except ImportError:
+    FE_AVAILABLE = False
+    fe = None
+    FeatureLookup = None
+    print("ℹ️ databricks.feature_engineering not available — using manual join fallback")
+
+# Define feature lookups (only if FE client is available)
+if FE_AVAILABLE:
+    feature_lookups = [
+        FeatureLookup(
+            table_name="demo.features.customer_features",
+            lookup_key="customer_id",
+            feature_names=["total_orders", "total_quantity", "avg_order_size", "days_since_last_order", "customer_segment"],
+        ),
+        FeatureLookup(
+            table_name="demo.features.product_features",
+            lookup_key="product_id",
+            feature_names=["product_order_count", "unique_customers", "avg_quantity_per_order"],
+        ),
+    ]
+else:
+    feature_lookups = []
 
 # Load training events (the base table with labels)
 training_df = spark.table("demo.ml.training_events")
 
 # Create training set with point-in-time correct feature joins
-try:
-    training_set = fe.create_training_set(
-        df=training_df,
-        feature_lookups=feature_lookups,
-        label="churn_label",
-    )
-    
-    training_data = training_set.load_df()
-    
-    print("✅ Training set created with point-in-time feature joins")
-    print(f"   Rows: {training_data.count()}")
-    print(f"   Columns: {training_data.columns}")
-    training_data.display()
-except Exception as e:
-    print(f"ℹ️ FeatureEngineeringClient requires specific setup: {e}")
-    print("   Falling back to manual point-in-time join...")
-    
-    # Manual join for demonstration
+if FE_AVAILABLE:
+    try:
+        training_set = fe.create_training_set(
+            df=training_df,
+            feature_lookups=feature_lookups,
+            label="churn_label",
+        )
+        
+        training_data = training_set.load_df()
+        
+        print("✅ Training set created with point-in-time feature joins")
+        print(f"   Rows: {training_data.count()}")
+        print(f"   Columns: {training_data.columns}")
+        training_data.display()
+    except Exception as e:
+        print(f"ℹ️ FeatureEngineeringClient requires specific setup: {e}")
+        print("   Falling back to manual point-in-time join...")
+        FE_AVAILABLE = False  # Disable for subsequent cells
+        
+        # Manual join for demonstration
+        training_data = (
+            training_df
+            .join(spark.table("demo.features.customer_features"), "customer_id", "left")
+            .join(spark.table("demo.features.product_features"), "product_id", "left")
+            .fillna(0)
+        )
+        print(f"✅ Manual join: {training_data.count()} rows, {len(training_data.columns)} columns")
+        training_data.display()
+else:
+    # Manual join fallback (no FE client)
     training_data = (
         training_df
         .join(spark.table("demo.features.customer_features"), "customer_id", "left")
         .join(spark.table("demo.features.product_features"), "product_id", "left")
         .fillna(0)
     )
-    print(f"✅ Manual join: {training_data.count()} rows, {len(training_data.columns)} columns")
+    training_set = None
+    print(f"✅ Manual join (no FE client): {training_data.count()} rows, {len(training_data.columns)} columns")
     training_data.display()
 
 # COMMAND ----------
@@ -221,16 +254,14 @@ from sklearn.metrics import accuracy_score, roc_auc_score, classification_report
 import pandas as pd
 
 # Convert to pandas for sklearn
-temp_df = training_data.drop("event_id", "event_date").fillna(0)
+pdf = training_data.drop("event_id", "event_date").toPandas().fillna(0)
 
 # Encode categorical columns
 for col_name in ["customer_segment"]:
-    if col_name in temp_df.columns:
+    if col_name in pdf.columns:
         from sklearn.preprocessing import LabelEncoder
         le = LabelEncoder()
-        temp_df[col_name] = le.fit_transform(temp_df[col_name].astype(str))
-
-pdf = temp_df.toPandas() if hasattr(temp_df, "toPandas") else temp_df
+        pdf[col_name] = le.fit_transform(pdf[col_name].astype(str))
 
 X = pdf.drop("churn_label", axis=1)
 y = pdf["churn_label"]
@@ -252,7 +283,7 @@ for name, imp in sorted(zip(X.columns, rf.feature_importances_), key=lambda x: -
 
 # COMMAND ----------
 
-# DBTITLE 1,Cell 6: Log Model with Feature Spec
+# DBTITLE 1,Cell 6: Log Model with Feature Spec & Register
 # Databricks notebook source
 # MAGIC %md
 # MAGIC ## Cell 6: Log Model with Feature Spec
@@ -278,10 +309,13 @@ with mlflow.start_run(run_name="rf_with_features") as run:
         "roc_auc": roc_auc_score(y_test, y_proba),
     })
     
-    # Log the model
-    mlflow.sklearn.log_model(rf, "churn_model")
+    # Log the model (with signature for UC registration requirement)
+    from mlflow.models import infer_signature
+    signature = infer_signature(X_train.head(5), rf.predict(X_train.head(5)))
+    mlflow.sklearn.log_model(rf, "churn_model", signature=signature)
     
     # Log model with feature spec (requires FeatureEngineeringClient)
+    logged_model_path = "churn_model"  # Default path if FE client fails
     try:
         fe.log_model(
             model=rf,
@@ -290,6 +324,7 @@ with mlflow.start_run(run_name="rf_with_features") as run:
             training_set=training_set if 'training_set' in dir() else None,
             feature_lookups=feature_lookups,
         )
+        logged_model_path = "churn_model_fe"
         print("✅ Model logged with feature spec (auto feature lookup at serving time)")
     except Exception as e:
         print(f"ℹ️ Feature spec logging requires full setup: {e}")
@@ -297,6 +332,53 @@ with mlflow.start_run(run_name="rf_with_features") as run:
     
     print(f"   Run ID: {run.info.run_id}")
     print(f"   Accuracy: {accuracy_score(y_test, y_pred):.4f}")
+
+# --- Register model in Model Registry with alias (not deprecated stages) ---
+from mlflow.tracking import MlflowClient
+
+model_name = "demo.ml.churn_feature_store_model"
+model_uri = f"runs:/{run.info.run_id}/{logged_model_path}"
+
+# Register the model
+result = mlflow.register_model(model_uri=model_uri, name=model_name)
+print(f"\n✅ Model registered: {model_name} v{result.version}")
+
+# Set champion alias (replaces deprecated transition_model_version_stage)
+client = MlflowClient()
+client.set_registered_model_alias(
+    name=model_name,
+    alias="champion",
+    version=result.version,
+)
+print(f"   Alias: champion")
+
+# Tag the version
+client.set_model_version_tag(
+    name=model_name,
+    version=result.version,
+    key="feature_spec",
+    value="enabled",
+)
+client.set_model_version_tag(
+    name=model_name,
+    version=result.version,
+    key="model_type",
+    value="random_forest",
+)
+
+# List all versions (using get_latest_versions for serverless compatibility)
+print("\n📋 Model versions:")
+try:
+    latest_versions = client.get_latest_versions(model_name)
+    for mv in latest_versions:
+        print(f"   Version {mv.version} | Aliases: {mv.aliases} | Tags: {getattr(mv, 'tags', {})}")
+except Exception as e:
+    print(f"   (Version listing via API: {type(e).__name__})")
+    print(f"   View versions in MLflow UI: https://dbc-0d9aeae5-5931.cloud.databricks.com/explore/data/models/demo/ml/churn_feature_store_model")
+
+# Key: Use alias URI for serving (not deprecated stage URI)
+print(f"\n💡 Serving URI: models:/{model_name}@champion")
+print("   (Not the deprecated: models:/{model_name}/Staging)")
 
 # COMMAND ----------
 
@@ -356,6 +438,126 @@ except Exception as e:
 
 # COMMAND ----------
 
+# DBTITLE 1,Cell 8: Online Feature Serving
+# Databricks notebook source
+# MAGIC %md
+# MAGIC ## Cell 8: Online Feature Serving — Deploy Feature Serving Endpoint
+# MAGIC
+# MAGIC Deploy a **Feature Serving endpoint** for real-time feature lookups.
+# MAGIC This enables low-latency feature retrieval for online inference (e.g. web apps, APIs).
+# MAGIC Requires Databricks Runtime 14.2 ML+ and the `databricks-feature-engineering` package.
+
+# COMMAND ----------
+
+try:
+    from databricks.feature_engineering import FeatureEngineeringClient, FeatureServingEndpointDeploymentConfig
+    fe = FeatureEngineeringClient()
+    FE_SERVING_AVAILABLE = True
+    print("✅ FeatureEngineeringClient available for Feature Serving")
+except ImportError:
+    FE_SERVING_AVAILABLE = False
+    fe = None
+    FeatureServingEndpointDeploymentConfig = None
+    print("ℹ️ databricks.feature_engineering not available — showing reference code")
+
+import mlflow.deployments
+
+# --- Deploy Feature Serving Endpoint ---
+# Exposes feature tables as a REST API for real-time feature lookup
+feature_endpoint_name = "customer-features-serving"
+
+try:
+    deployment = fe.deploy_feature_serving_endpoint(
+        name=feature_endpoint_name,
+        feature_table_name="demo.features.customer_features",
+        deployment_config=FeatureServingEndpointDeploymentConfig(
+            workload_size="Small",
+            scale_to_zero_enabled=True,
+        ),
+    )
+    print(f"✅ Feature Serving endpoint created: {feature_endpoint_name}")
+    print(f"   Source table: demo.features.customer_features")
+    print(f"   Scale-to-zero: enabled")
+except Exception as e:
+    if "already exists" in str(e).lower() or "RESOURCE_ALREADY_EXISTS" in str(e):
+        print(f"ℹ️  Feature Serving endpoint '{feature_endpoint_name}' already exists")
+    else:
+        print(f"⚠️  Feature Serving requires Databricks Runtime 14.2 ML+")
+        print(f"   Error: {type(e).__name__}: {e}")
+        if not FE_SERVING_AVAILABLE:
+            print("   (Package not installed on this runtime — code shown as reference)")
+
+# --- Query the Feature Serving endpoint ---
+print("\n📊 Querying features online (real-time lookup):")
+try:
+    deploy_client = mlflow.deployments.get_deploy_client("databricks")
+    feature_response = deploy_client.predict(
+        endpoint=feature_endpoint_name,
+        inputs={"customer_id": [1, 2, 3]},
+    )
+    print(f"   Response: {feature_response}")
+except Exception as e:
+    print(f"   (Endpoint may take 5-10 min to warm up. Error: {type(e).__name__})")
+    print("   Once ready, use deploy_client.predict(endpoint=..., inputs={'customer_id': [1,2,3]})")
+
+# --- Deploy Model + Features as a serving endpoint ---
+print("\n🤖 Deploying model with auto feature lookup...")
+model_endpoint_name = "churn-model-with-features"
+
+try:
+    model_endpoint = deploy_client.create_endpoint(
+        name=model_endpoint_name,
+        config={
+            "served_entities": [{
+                "entity_name": model_name,
+                "entity_version": "champion",  # Use alias
+                "workload_size": "Small",
+                "scale_to_zero_enabled": True,
+            }],
+        },
+    )
+    print(f"✅ Model serving endpoint created: {model_endpoint_name}")
+    print(f"   Model: {model_name} @ champion")
+    print(f"   Feature spec: auto-lookup from feature tables")
+except Exception as e:
+    if "already exists" in str(e).lower() or "RESOURCE_ALREADY_EXISTS" in str(e):
+        print(f"ℹ️  Model endpoint '{model_endpoint_name}' already exists")
+    else:
+        print(f"⚠️  Endpoint creation note: {type(e).__name__}")
+        print("   (In production, this creates a serverless endpoint with auto feature lookup)")
+
+# --- Call model endpoint with feature lookup ---
+print("\n📊 Real-time prediction via model + feature serving:")
+try:
+    # The endpoint auto-fetches features from feature tables
+    # Only need to provide entity keys (customer_id, product_id)
+    prediction_response = deploy_client.predict(
+        endpoint=model_endpoint_name,
+        inputs={"customer_id": [1], "product_id": [101]},
+    )
+    print(f"   Prediction: {prediction_response}")
+except Exception as e:
+    print(f"   (Endpoint warming up. Error: {type(e).__name__})")
+    print("   Once ready, the endpoint auto-fetches features — you only pass entity keys")
+
+print("\n💡 Feature Serving Architecture:")
+print("   ┌─────────────┐     ┌──────────────────────┐     ┌──────────────┐")
+print("   │  Client App  │────▶│ Model Serving Endpoint│────▶│  Prediction   │")
+print("   │ (entity keys)│     │  (model + feature spec)│     │  + features   │")
+print("   └─────────────┘     └──────────┬───────────┘     └──────────────┘")
+print("                                    │")
+print("                         ┌──────────▼───────────┐")
+print("                         │ Feature Serving Endpoint│")
+print("                         │ (real-time lookup)       │")
+print("                         └──────────┬───────────┘")
+print("                                    │")
+print("                         ┌──────────▼───────────┐")
+print("                         │ Feature Table (UC)      │")
+print("                         │ (Delta + Online Store)   │")
+print("                         └──────────────────────┘")
+
+# COMMAND ----------
+
 # DBTITLE 1,Key Takeaways
 # MAGIC %md
 # MAGIC # Key Takeaways
@@ -367,17 +569,32 @@ except Exception as e:
 # MAGIC | **Point-in-time joins** | Prevent feature leakage — no future data in training |
 # MAGIC | **Feature spec logging** | Model auto-fetches features at serving time |
 # MAGIC | **score_batch** | Batch scoring without manual feature pipeline |
+# MAGIC | **Model Registry aliases** | Use 'champion'/'challenger' aliases instead of deprecated stages |
+# MAGIC | **Online Feature Serving** | Deploy Feature Serving endpoint for real-time feature lookup |
+# MAGIC | **Model + Feature Serving** | Endpoint auto-fetches features — client only passes entity keys |
 # MAGIC
 # MAGIC ## Best Practices
 # MAGIC 1. **Store features in Unity Catalog** — governed, discoverable, reusable across teams
 # MAGIC 2. **Use point-in-time joins** — never let future data leak into training
 # MAGIC 3. **Log feature spec with model** — enables auto feature lookup at serving time
-# MAGIC 4. **Version feature tables** — track schema changes and enable reproducibility
-# MAGIC 5. **Reuse features across models** — avoid duplicate feature engineering pipelines
-# MAGIC 6. **Monitor feature drift** — compare training vs serving feature distributions
+# MAGIC 4. **Register models with aliases** — use `@champion` URI, not deprecated `/Staging` stage
+# MAGIC 5. **Version feature tables** — track schema changes and enable reproducibility
+# MAGIC 6. **Reuse features across models** — avoid duplicate feature engineering pipelines
+# MAGIC 7. **Deploy Feature Serving endpoints** — real-time feature lookup for online inference (Runtime 14.2 ML+)
+# MAGIC 8. **Monitor feature drift** — compare training vs serving feature distributions
+# MAGIC 9. **Use MLflow Deployments SDK** — automate endpoint creation, updates, and traffic splitting
 # MAGIC
 # MAGIC > **Note**: The Feature Engineering Client (`databricks-feature-engineering`) is the current API.
-# MAGIC > The older `FeatureStoreClient` API is deprecated. See [Feature Engineering documentation](https://docs.databricks.com/machine-learning/feature-store/index.html).
+# MAGIC > The older `FeatureStoreClient` API is deprecated. Model Registry stages are deprecated — use aliases.
+# MAGIC > See [Feature Engineering documentation](https://docs.databricks.com/machine-learning/feature-store/index.html).
+# MAGIC
+# MAGIC ---
+# MAGIC
+# MAGIC **Module 09 notebook updated to Databricks ML best practices:**
+# MAGIC * Model Registry aliases instead of deprecated stages
+# MAGIC * Online Feature Serving endpoint deployment code
+# MAGIC * Model + Feature Serving endpoint with auto feature lookup
+# MAGIC * MLflow Deployments SDK for programmatic endpoint management
 
 # COMMAND ----------
 
