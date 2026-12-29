@@ -33,7 +33,7 @@ Run your Databricks AI Platform pipeline (module 21) from Kubernetes. K8s trigge
 | File | Purpose |
 |------|---------|
 | `trigger_pipeline.py` | Python script: authenticates via OAuth M2M, triggers job, polls status |
-| `Dockerfile` | Builds the lightweight trigger image (Python 3.12 + databricks-sdk only) |
+| `Dockerfile.py` | Builds the lightweight trigger image (Python 3.12 + databricks-sdk only). Saved with a `.py` extension because workspace files require one — rename to `Dockerfile` locally, or use `docker build -f Dockerfile.py` |
 | `k8s-secret.yaml` | K8s Secret with OAuth credentials (host, client_id, client_secret) |
 | `k8s-configmap.yaml` | K8s ConfigMap with pipeline config (job name, poll interval, timeout) |
 | `k8s-cronjob.yaml` | K8s CronJob manifest (namespace, schedule, resources, security) |
@@ -91,8 +91,9 @@ Or create the job manually in the Databricks UI:
 ```bash
 cd k8s/
 
-# Build the trigger image
-docker build -t your-registry/ai-platform-trigger:latest .
+# Build the trigger image (note: -f because the file is Dockerfile.py in the workspace;
+# locally you can rename it to plain `Dockerfile` and drop the -f flag)
+docker build -f Dockerfile.py -t your-registry/ai-platform-trigger:latest .
 
 # Push to your container registry
 docker push your-registry/ai-platform-trigger:latest

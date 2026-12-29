@@ -18,9 +18,9 @@ A hands-on learning resource for the Databricks platform covering Data Engineeri
 | 04 | [04-sdp-pipelines](04-sdp-pipelines/sdp_medallion_pipeline) | Spark Declarative Pipelines (SDP), @dlt expectations, streaming tables, materialized views | Advanced |
 | 05 | [05-uc-governance](05-uc-governance/uc_governance_demo) | Unity Catalog, GRANT/REVOKE, tags, row-level security, column masking, audit logs, lineage | Advanced |
 | 06 | [06-structured-streaming](06-structured-streaming/structured_streaming_demo) | Structured Streaming, watermarks, windowed aggregations, deduplication, stream-stream joins, foreachBatch | Advanced |
-| 07 | [07-mlflow-tracking](07-mlflow-tracking/mlflow_tracking_demo) | MLflow tracking, autologging, hyperparameter tuning, Model Registry, model serving | Intermediate |
+| 07 | [07-mlflow-tracking](07-mlflow-tracking/mlflow_tracking_demo) | MLflow tracking, autologging, hyperparameter tuning, Model Registry aliases (champion/challenger), model evaluation, Model Serving via MLflow Deployments SDK | Intermediate |
 | 08 | [08-databricks-sql](08-databricks-sql/databricks_sql_features) | Views, Materialized Views, Window Functions, CTEs, PIVOT, Delta SQL, AI Functions, Liquid Clustering | Intermediate |
-| 09 | [09-feature-engineering](09-feature-engineering/feature_store_demo) | Feature Store, FeatureLookup, point-in-time joins, create_training_set, score_batch, model logging | Advanced |
+| 09 | [09-feature-engineering](09-feature-engineering/feature_store_demo) | Feature Store, FeatureLookup, point-in-time joins, create_training_set, score_batch, online feature serving, model logging | Advanced |
 | 10 | [10-genai-rag](10-genai-rag/genai_rag_demo) | AI Functions (SQL), Vector Search, embeddings, RAG pipeline, LLM serving, AI Gateway, Agent Bricks | Advanced |
 | 11 | [11-end-to-end-ml-pipeline](11-end-to-end-ml-pipeline/end_to_end_ml_pipeline) | End-to-end: data → features → train → MLflow → registry → serving. Includes Mac M3 Pro local dev via Databricks Connect + PyTorch MPS | Advanced |
 | 12 | [12-jobs-orchestration-dab](12-jobs-orchestration-dab/jobs_orchestration_dab) | Lakeflow Jobs, multi-task workflows, scheduling, triggers, Declarative Automation Bundles (DAB), CI/CD patterns | Advanced |
@@ -73,9 +73,9 @@ Conceptual reference docs — not scenario walkthroughs. Read these before divin
 | AI Functions in SQL (ai_query, ai_forecast) | 08, 10 | ✅ Covered |
 | Liquid Clustering & OPTIMIZE/ZORDER | 03, 08 | ✅ Covered |
 | Deletion Vectors | 03 | ✅ Covered |
-| MLflow (tracking, autologging, registry) | 07, 11 | ✅ Covered |
+| MLflow (tracking, autologging, registry aliases, model evaluation) | 07, 09, 11 | ✅ Covered |
 | Feature Store / Feature Engineering | 09, 11 | ✅ Covered |
-| Model Serving (reference) | 07, 11 | ✅ Covered |
+| Model Serving (MLflow Deployments SDK) | 07, 09, 11 | ✅ Covered |
 | Vector Search & RAG | 10 | ✅ Covered |
 | LLM Serving & AI Gateway | 10 | ✅ Covered |
 | Agent Bricks (reference) | 10 | ✅ Covered |
