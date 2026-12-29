@@ -92,3 +92,11 @@ print("   Sam Brown filtered out in Silver due to null amount")
 
 # COMMAND ----------
 
+# DBTITLE 1,Cleanup — Drop Tables
+# Databricks notebook source
+# Cell 6: Cleanup — idempotently drop the tables created by this notebook
+# NOTE: keep the `ops` catalog itself (a published dashboard depends on it)
+spark.sql("DROP TABLE IF EXISTS ops.bronze.customer_transactions")
+spark.sql("DROP TABLE IF EXISTS ops.silver.customer_transactions_cleaned")
+spark.sql("DROP TABLE IF EXISTS ops.gold.customer_spending")
+print("🧹 Cleanup complete: dropped medallion tables (ops catalog kept)")

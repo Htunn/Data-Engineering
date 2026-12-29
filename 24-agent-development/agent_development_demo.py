@@ -285,3 +285,11 @@ print("   4. Agent runs on serverless with OAuth authentication")
 
 # COMMAND ----------
 
+# DBTITLE 1,Cleanup — Drop Functions & Tables
+# Databricks notebook source
+# Cleanup: idempotently drop the UC functions and tables created by this notebook
+# (The Supervisor Agent and custom agent configs are only printed, never created — no server objects to tear down)
+spark.sql("DROP FUNCTION IF EXISTS demo.agents.get_customer_tier")
+spark.sql("DROP FUNCTION IF EXISTS demo.agents.get_revenue_summary")
+spark.sql("DROP TABLE IF EXISTS demo.agents.customer_feedback")
+print("🧹 Cleanup complete: dropped demo.agents functions and customer_feedback table")

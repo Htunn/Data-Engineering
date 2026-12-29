@@ -5,6 +5,10 @@
 # MAGIC
 # MAGIC **Use Case**: Build Retrieval-Augmented Generation (RAG) pipelines with Databricks AI tools.
 # MAGIC
+# MAGIC > **⚠️ ILLUSTRATIVE MODULE — SIMULATED, NOT LIVE**: This module is a walkthrough, not a working RAG pipeline — the embeddings are randomly generated fakes.
+# MAGIC > The Vector Search, LLM serving, and AI Gateway steps are shown as printed configuration rather than executed, because they require provisioned endpoints (a Vector Search endpoint, a model serving endpoint, AI Gateway) and quota.
+# MAGIC > Read the printed code to learn the RAG pattern; do not expect real retrieval or generated answers.
+# MAGIC
 # MAGIC ## Features Covered
 # MAGIC
 # MAGIC | Feature | Description |
@@ -407,6 +411,3 @@ print("""
 # MAGIC - [AI Functions](https://docs.databricks.com/en/sql/language-manual/functions/ai_query.html)
 # MAGIC - [Agent Framework](https://docs.databricks.com/en/generative-ai/create-agent.html)
 # MAGIC - [AI Gateway](https://docs.databricks.com/en/generative-ai/ai-gateway/index.html)
-
-# COMMAND ----------
-
