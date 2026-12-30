@@ -43,6 +43,10 @@ A hands-on learning resource for the Databricks platform covering Data Engineeri
 | 29 | [29-uc-advanced](29-uc-advanced/uc_advanced_demo) | UC Advanced: information schema queries, ABAC (row filters + column masks), Databricks Marketplace, auto-classification, lineage API | Advanced |
 | 30 | [30-disaster-recovery](30-disaster-recovery/disaster_recovery_demo) | Disaster Recovery: DEEP CLONE backups, Time Travel recovery (RESTORE TABLE), cross-region replication, workspace migration, DR workflow | Advanced |
 
+## Verification Status
+
+All 30 modules were smoke-run on Databricks serverless compute (December 2026) for the v1.0.0 release: 28 modules executed end-to-end with every code cell green — 15 of them fixed for runtime bugs and serverless-compute restrictions along the way, then re-executed to green. The remaining two are environment-dependent and desk-checked: **04** (SDP pipeline — requires a DLT pipeline runtime) and **22** (SLM fine-tuning — requires GPU compute). Module 06's streaming cells are additionally backed by a full real-notebook run. See [CHANGELOG.md](CHANGELOG.md) for the per-module fix list.
+
 ## Documentation
 
 Conceptual reference docs — not scenario walkthroughs. Read these before diving into the notebooks.
