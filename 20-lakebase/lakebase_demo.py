@@ -120,7 +120,7 @@ print('    print(f"  Branch: {b.branch_name} | Source: {b.source_branch}")')
 print()
 print('# 7. List endpoints')
 print('for e in w.postgres.list_endpoints(project_name=project.name):')
-print('    print(f"  Endpoint: {e.endpoint_name} | State: {e.state}")
+print('    print(f"  Endpoint: {e.endpoint_name} | State: {e.state}")')
 
 # COMMAND ----------
 
@@ -220,4 +220,5 @@ print('   w.postgres.delete_project(project_name=project.name)')
 print('   print("Cleaned up Lakebase demo resources")')
 
 # COMMAND ----------
+
 

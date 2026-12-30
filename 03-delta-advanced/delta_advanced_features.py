@@ -50,7 +50,7 @@ customers_data = [
 ]
 
 spark.createDataFrame(customers_data, ["customer_id", "name", "email", "tier", "total_spend", "signup_date"]) \
-    .write.format("delta").saveAsTable("demo.delta.customers")
+    .write.format("delta").option("delta.enableChangeDataFeed", "true").saveAsTable("demo.delta.customers")
 
 print("✅ Source table demo.delta.customers created with 5 rows")
 spark.table("demo.delta.customers").display()
@@ -174,8 +174,7 @@ spark.sql("""
 
 # COMMAND ----------
 
-# Enable CDF on the customers table
-spark.sql("ALTER TABLE demo.delta.customers SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
+# CDF was enabled at table creation (Cell 1) — change data is recorded from version 0
 
 # Make some changes to generate CDF events
 spark.sql("INSERT INTO demo.delta.customers VALUES (7, 'Alice Chen', 'alice@example.com', 'Silver', 800.0, '2025-04-15')")
@@ -186,14 +185,14 @@ spark.sql("DELETE FROM demo.delta.customers WHERE customer_id = 5")
 print("📊 Change Data Feed for demo.delta.customers:")
 spark.sql("""
     SELECT _change_type, customer_id, name, tier, total_spend, _commit_version, _commit_timestamp
-    FROM table_changes('demo.delta.customers', 'earliest')
+    FROM table_changes('demo.delta.customers', 0)
     ORDER BY _commit_version, customer_id
 """).display()
 
 print("\n📈 Change type summary:")
 spark.sql("""
     SELECT _change_type, COUNT(*) as count
-    FROM table_changes('demo.delta.customers', 'earliest')
+    FROM table_changes('demo.delta.customers', 0)
     GROUP BY _change_type
     ORDER BY count DESC
 """).display()
@@ -240,6 +239,8 @@ print("\n💡 Uncomment RESTORE above to roll back to any version")
 
 # COMMAND ----------
 
+import random
+
 # Create a table with many small files
 spark.sql("DROP TABLE IF EXISTS demo.delta.events_partitioned")
 spark.sql("CREATE TABLE demo.delta.events_partitioned (event_id LONG, user_id LONG, event_type STRING, event_time TIMESTAMP, value DOUBLE) USING DELTA PARTITIONED BY (event_type)")
@@ -280,18 +281,39 @@ print("\n✅ Files compacted — queries filtering on user_id will benefit from 
 # COMMAND ----------
 
 # VACUUM with retention check (default 7 days)
-# For demo, we use 0 hours — DRY RUN first
-print("🔍 VACUUM DRY RUN (what would be deleted):")
-spark.sql("VACUUM demo.delta.events_partitioned RETAIN 0 HOURS DRY RUN").display()
+# For demo, we use 0 hours — the retention safety check applies to DRY RUN too,
+# so it must be disabled BEFORE the dry run (and restored after).
+def set_retention_check(enabled):
+    val = str(enabled).lower()
+    try:
+        spark.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", val)
+        return True
+    except Exception:
+        try:
+            spark.sql(f"SET spark.databricks.delta.retentionDurationCheck.enabled = {val}")
+            return True
+        except Exception as e:
+            print(f"  retentionDurationCheck not settable on this compute: {str(e).splitlines()[0]}")
+            return False
 
-# Actual VACUUM (override retention check for demo purposes)
-# spark.conf.set("spark.databricks.delta.vacuum.parquetStatsIgnoreProtected", "true")
-print("\n⏳ Running VACUUM (0 hours retention for demo)...")
-spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = false")
-spark.sql("VACUUM demo.delta.events_partitioned RETAIN 0 HOURS")
-spark.sql("SET spark.databricks.delta.retentionDurationCheck.enabled = true")
+check_disabled = set_retention_check(False)
 
-print("✅ VACUUM completed — orphaned files removed")
+if check_disabled:
+    print("🔍 VACUUM DRY RUN (what would be deleted):")
+    spark.sql("VACUUM demo.delta.events_partitioned RETAIN 0 HOURS DRY RUN").display()
+
+    # Actual VACUUM (0 hours retention for demo purposes only)
+    print("\n⏳ Running VACUUM (0 hours retention for demo)...")
+    spark.sql("VACUUM demo.delta.events_partitioned RETAIN 0 HOURS")
+    set_retention_check(True)
+    print("✅ VACUUM completed — orphaned files removed")
+else:
+    # Safety check can't be disabled (e.g. on serverless) — show VACUUM mechanics
+    # with the default retention instead, which never needs the override
+    print("🔍 VACUUM DRY RUN with default 7-day retention (0-hour needs the safety-check override):")
+    spark.sql("VACUUM demo.delta.events_partitioned DRY RUN").display()
+    print("\nℹ️ Skipping the 0-hour VACUUM — the retentionDurationCheck override")
+    print("   is not permitted on this compute. In production you would rarely override it anyway.")
 print(f"   Table still has {spark.table('demo.delta.events_partitioned').count()} rows")
 
 # ⚠️ Production best practices:
@@ -865,4 +887,5 @@ print("   On Databricks: Delta for everything; JSON/CSV/XML for ingestion; conve
 # MAGIC 12. **XML for legacy systems** — SOAP APIs, enterprise integrations; largest format, convert to Delta ASAP
 
 # COMMAND ----------
+
 

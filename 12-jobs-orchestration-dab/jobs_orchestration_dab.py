@@ -41,8 +41,8 @@
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.jobs import (
-    JobTaskSettings, NotebookTask, TaskDependency, 
-    CronSchedule, TriggerType
+    JobSettings, Task, NotebookTask, TaskDependency,
+    CronSchedule, PauseStatus, TriggerType
 )
 from databricks.sdk.service.workspace import ObjectType
 
@@ -59,35 +59,35 @@ for j in w.jobs.list(name=job_name):
 job = w.jobs.create(
     name=job_name,
     tasks=[
-        {
-            "task_key": "bronze_ingestion",
-            "description": "Run bronze layer ingestion notebook",
-            "notebook_task": {
-                "notebook_path": "/Repos/martin.mystery9@gmail.com/dataengineering/01-medallion-fundamentals/simple_medallion_architecture",
-            },
-        },
-        {
-            "task_key": "data_validation",
-            "description": "Validate data quality after ingestion",
-            "depends_on": [{"task_key": "bronze_ingestion"}],
-            "notebook_task": {
-                "notebook_path": "/Repos/martin.mystery9@gmail.com/dataengineering/03-delta-advanced/delta_advanced_features",
-            },
-        },
-        {
-            "task_key": "ml_training",
-            "description": "Train model on processed data",
-            "depends_on": [{"task_key": "data_validation"}],
-            "notebook_task": {
-                "notebook_path": "/Repos/martin.mystery9@gmail.com/dataengineering/11-end-to-end-ml-pipeline/end_to_end_ml_pipeline",
-            },
-        },
+        Task(
+            task_key="bronze_ingestion",
+            description="Run bronze layer ingestion notebook",
+            notebook_task=NotebookTask(
+                notebook_path="/Repos/martin.mystery9@gmail.com/dataengineering/01-medallion-fundamentals/simple_medallion_architecture",
+            ),
+        ),
+        Task(
+            task_key="data_validation",
+            description="Validate data quality after ingestion",
+            depends_on=[TaskDependency(task_key="bronze_ingestion")],
+            notebook_task=NotebookTask(
+                notebook_path="/Repos/martin.mystery9@gmail.com/dataengineering/03-delta-advanced/delta_advanced_features",
+            ),
+        ),
+        Task(
+            task_key="ml_training",
+            description="Train model on processed data",
+            depends_on=[TaskDependency(task_key="data_validation")],
+            notebook_task=NotebookTask(
+                notebook_path="/Repos/martin.mystery9@gmail.com/dataengineering/11-end-to-end-ml-pipeline/end_to_end_ml_pipeline",
+            ),
+        ),
     ],
-    schedule={
-        "quartz_cron_expression": "0 0 8 * * ?",  # Daily at 8 AM UTC
-        "timezone_id": "UTC",
-        "pause_status": "UNPAUSED",
-    },
+    schedule=CronSchedule(
+        quartz_cron_expression="0 0 8 * * ?",  # Daily at 8 AM UTC
+        timezone_id="UTC",
+        pause_status=PauseStatus.UNPAUSED,
+    ),
     tags={"module": "12", "purpose": "learning", "env": "dev"},
 )
 
@@ -357,4 +357,5 @@ w.jobs.delete(job_id=job.job_id)
 print("✅ Job deleted (demo complete)")
 
 # COMMAND ----------
+
 

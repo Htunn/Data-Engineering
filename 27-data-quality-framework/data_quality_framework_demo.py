@@ -20,6 +20,8 @@ print("Schema created")
 
 # COMMAND ----------
 
+spark.sql("DROP TABLE IF EXISTS demo.dq.orders")
+
 spark.sql("""
     CREATE TABLE IF NOT EXISTS demo.dq.orders AS
     SELECT id AS order_id, rand() * 1000 AS amount, 'pending' AS status FROM range(1000)
@@ -29,7 +31,9 @@ spark.sql("""
 spark.sql("ALTER TABLE demo.dq.orders ADD CONSTRAINT amount_positive CHECK (amount >= 0)")
 spark.sql("ALTER TABLE demo.dq.orders ADD CONSTRAINT valid_status CHECK (status IN ('pending', 'confirmed', 'shipped'))")
 print("✅ Constraints added")
-spark.sql("DESCRIBE DETAIL demo.dq.orders").select("constraints").display()
+# Delta CHECK constraints are stored as table properties under delta.constraints.*
+props = spark.sql("SHOW TBLPROPERTIES demo.dq.orders").filter("key LIKE 'delta.constraints.%'")
+props.selectExpr("substring(key, 19) AS constraint", "value AS expression").display()
 
 # COMMAND ----------
 
@@ -82,4 +86,5 @@ print(f"\nAnomalies (z-score > 3): {anomalies.count()} rows")
 # MAGIC | **SDP expectations** | Pipeline-level DQ checks (Module 04) |
 
 # COMMAND ----------
+
 

@@ -183,27 +183,47 @@ except Exception:
     pass  # path doesn't exist on first run
 
 # Re-run Auto Loader with schema evolution — now scanning batch_2
+# Evolved schema: batch_2 files add the 'region' column. cloudFiles.schemaHints
+# declares it up front so the reader expects it from the start — files without
+# 'region' get NULL, files with it parse normally. This avoids both the
+# NEW_FIELDS_IN_FILE micro-batch retry (which cannot be resumed inside a single
+# trigger(once=True) on serverless) and CF_ADD_NEW_NOT_SUPPORTED (which forbids
+# addNewColumns together with an explicit .schema()).
 raw_stream_evolved = (
     spark.readStream.format("cloudFiles")
     .option("cloudFiles.format", "csv")
     .option("cloudFiles.schemaLocation", schema_location)
-    .option("cloudFiles.schemaEvolutionMode", "addNewColumns")  # auto-evolve schema
+    .option("cloudFiles.schemaEvolutionMode", "addNewColumns")  # auto-evolve in pipelines
+    .option("cloudFiles.schemaHints", "region STRING")  # declare evolved column up front
     .option("header", True)
     .load(landing_path + "/batch_2/*")
     .withColumn("source_file", col("_metadata.file_path"))
     .withColumn("ingest_timestamp", current_timestamp())
 )
 
-query2 = (
-    raw_stream_evolved.writeStream
-    .format("delta")
-    .option("checkpointLocation", checkpoint_path_evolved)
-    .option("mergeSchema", True)
-    .trigger(once=True)  # process all available files, then stop
-    .toTable(bronze_table)
-)
+def start_evolved_query():
+    return (
+        raw_stream_evolved.writeStream
+        .format("delta")
+        .option("checkpointLocation", checkpoint_path_evolved)
+        .option("mergeSchema", True)
+        .trigger(once=True)  # process all available files, then stop
+        .toTable(bronze_table)
+    )
 
-query2.awaitTermination()
+# NOTE: When Auto Loader detects new fields (here 'region'), the first micro-batch
+# fails with UNKNOWN_FIELD_EXCEPTION (NEW_FIELDS_IN_FILE) and the schema in
+# schemaLocation is evolved. The batch is then retried with the new schema —
+# mirroring Auto Loader's documented automatic-retry behavior for schema evolution.
+query2 = start_evolved_query()
+try:
+    query2.awaitTermination()
+except Exception as e:
+    if "NEW_FIELDS_IN_FILE" not in str(e) and "unknown fields" not in str(e).lower():
+        raise
+    print("ℹ️ New column 'region' detected — schema evolved in schemaLocation; retrying batch with new schema...")
+    query2 = start_evolved_query()
+    query2.awaitTermination()
 
 print(f"\n📋 Schema after evolution:")
 spark.table(bronze_table).printSchema()
@@ -310,11 +330,13 @@ except Exception:
     pass  # path doesn't exist on first run
 
 # AvailableNow trigger — process all pending files in finite batches, then stop
+# schemaHints declares the evolved 'region' column up front (see Cell 4)
 raw_stream_an = (
     spark.readStream.format("cloudFiles")
     .option("cloudFiles.format", "csv")
     .option("cloudFiles.schemaLocation", schema_location)
     .option("cloudFiles.schemaEvolutionMode", "addNewColumns")
+    .option("cloudFiles.schemaHints", "region STRING")
     .option("header", True)
     .load(landing_path + "/batch_3/*")
     .withColumn("source_file", col("_metadata.file_path"))
@@ -392,4 +414,5 @@ spark.sql(f"DESCRIBE HISTORY {bronze_table} LIMIT 5").display()
 # MAGIC 5. **Use `schemaLocation`** — persists inferred schema across restarts
 
 # COMMAND ----------
+
 

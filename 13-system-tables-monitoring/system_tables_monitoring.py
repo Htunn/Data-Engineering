@@ -37,10 +37,11 @@
 
 # Daily DBU usage by sku
 print('Daily DBU Usage (last 7 days):')
-spark.sql("""
+try:
+    spark.sql("""
 SELECT
     usage_date,
-    sku_name,
+    u.sku_name,
     sum(usage_quantity) AS dbus,
     round(sum(usage_quantity) * avg(list_price), 2) AS estimated_cost_usd
 FROM system.billing.usage u
@@ -49,10 +50,15 @@ JOIN system.billing.list_prices p
 WHERE usage_date >= dateadd(day, -7, current_date())
     AND p.price_start_time <= u.usage_date
     AND (p.price_end_time IS NULL OR p.price_end_time > u.usage_date)
-GROUP BY usage_date, sku_name
+GROUP BY usage_date, u.sku_name
 ORDER BY usage_date DESC, dbus DESC
 LIMIT 20
 """).display()
+except Exception:
+    # list_prices may not be synchronized in all workspaces (DELTA_SHARING_PROVISIONING_STATE_NOT_ACTIVE)
+    print('system.billing.list_prices not yet synchronized in this workspace — showing schema/example queries instead')
+    print('Example — dollar attribution: JOIN system.billing.usage u WITH system.billing.list_prices p ON u.sku_name = p.sku_name,')
+    print('keeping only prices valid at usage_date (price_start_time <= usage_date AND (price_end_time IS NULL OR price_end_time > usage_date)).')
 
 # COMMAND ----------
 
@@ -76,11 +82,11 @@ SELECT
     worker_count,
     change_time
 FROM system.compute.clusters
+WHERE delete_time IS NULL
 QUALIFY ROW_NUMBER() OVER (
     PARTITION BY workspace_id, cluster_id 
     ORDER BY change_time DESC
 ) = 1
-WHERE delete_time IS NULL
 ORDER BY change_time DESC
 LIMIT 15
 """).display()
@@ -91,9 +97,12 @@ spark.sql("""
 SELECT
     warehouse_id,
     warehouse_name,
-    state,
-    cluster_count,
-    auto_stop_mins
+    warehouse_type,
+    warehouse_size,
+    min_clusters,
+    max_clusters,
+    auto_stop_minutes,
+    change_time
 FROM system.compute.warehouses
 QUALIFY ROW_NUMBER() OVER (
     PARTITION BY warehouse_id
@@ -121,7 +130,7 @@ SELECT
     event_date,
     action_name,
     count(*) AS event_count,
-    collect_set(useridentity.email) AS users
+    collect_set(user_identity.email) AS users
 FROM system.access.audit
 WHERE event_date >= dateadd(hour, -24, current_timestamp())
 GROUP BY event_date, action_name
@@ -135,7 +144,7 @@ spark.sql("""
 SELECT
     event_time,
     action_name,
-    useridentity.email AS user,
+    user_identity.email AS user,
     request_params,
     response.error_message
 FROM system.access.audit
@@ -162,13 +171,13 @@ spark.sql("""
 SELECT
     start_time,
     statement_type,
-    executed_as_user_email,
-    total_task_time_ms / 1000 AS total_seconds,
-    rows_produced,
+    executed_as,
+    total_task_duration_ms / 1000 AS total_seconds,
+    produced_rows,
     LEFT(statement_text, 120) AS query_preview
 FROM system.query.history
 WHERE start_time >= dateadd(day, -7, current_date())
-ORDER BY total_task_time_ms DESC
+ORDER BY total_task_duration_ms DESC
 LIMIT 10
 """).display()
 
@@ -176,12 +185,12 @@ LIMIT 10
 print('\nQuery Count by User (last 7 days):')
 spark.sql("""
 SELECT
-    executed_as_user_email AS user,
+    executed_as AS user,
     count(*) AS query_count,
-    round(sum(total_task_time_ms) / 1000, 1) AS total_time_seconds
+    round(sum(total_task_duration_ms) / 1000, 1) AS total_time_seconds
 FROM system.query.history
 WHERE start_time >= dateadd(day, -7, current_date())
-GROUP BY executed_as_user_email
+GROUP BY executed_as
 ORDER BY query_count DESC
 LIMIT 10
 """).display()
@@ -193,24 +202,31 @@ LIMIT 10
 # MAGIC %md
 # MAGIC ## Cell 5: Lakeflow Jobs — Runs and Reliability
 # MAGIC
-# MAGIC `system.lakeflow.jobs` (SCD2) and `system.lakeflow.job_runs` track job definitions and execution history.
+# MAGIC `system.lakeflow.jobs` (SCD2, with change_time/delete_time) and `system.lakeflow.job_run_timeline` track job definitions and execution history.
+# MAGIC NOTE: there is no `job_runs` table — run history lives in `job_run_timeline`, and job names come from joining the SCD2 `jobs` table.
 
 # COMMAND ----------
 
-# Job run history
+# Job run history (job_run_timeline = one row per run; jobs is SCD2 — join for names)
 print('Recent Job Runs:')
 spark.sql("""
 SELECT
-    workspace_id,
-    job_id,
-    job_name,
-    result_state,
-    start_time,
-    end_time,
-    task_run_count
-FROM system.lakeflow.job_runs
-WHERE start_time >= dateadd(day, -7, current_date())
-ORDER BY start_time DESC
+    r.job_id,
+    j.name AS job_name,
+    r.run_name,
+    r.trigger_type,
+    r.result_state,
+    r.period_start_time,
+    r.period_end_time,
+    r.execution_duration_seconds
+FROM system.lakeflow.job_run_timeline r
+JOIN system.lakeflow.jobs j
+    ON r.job_id = j.job_id
+    AND j.change_time <= r.period_start_time
+    AND (j.delete_time IS NULL OR j.delete_time > r.period_start_time)
+WHERE r.period_start_time >= dateadd(day, -7, current_date())
+    AND r.run_type = 'JOB_RUN'
+ORDER BY r.period_start_time DESC
 LIMIT 20
 """).display()
 
@@ -218,16 +234,21 @@ LIMIT 20
 print('\nJob Success Rate (last 30 days):')
 spark.sql("""
 SELECT
-    job_name,
+    j.name AS job_name,
     count(*) AS total_runs,
-    sum(CASE WHEN result_state = 'SUCCEEDED' THEN 1 ELSE 0 END) AS successful,
+    sum(CASE WHEN r.result_state = 'SUCCEEDED' THEN 1 ELSE 0 END) AS successful,
     round(
-        sum(CASE WHEN result_state = 'SUCCEEDED' THEN 1 ELSE 0 END) * 100.0 / count(*),
+        sum(CASE WHEN r.result_state = 'SUCCEEDED' THEN 1 ELSE 0 END) * 100.0 / count(*),
         1
     ) AS success_rate_pct
-FROM system.lakeflow.job_runs
-WHERE start_time >= dateadd(day, -30, current_date())
-GROUP BY job_name
+FROM system.lakeflow.job_run_timeline r
+JOIN system.lakeflow.jobs j
+    ON r.job_id = j.job_id
+    AND j.change_time <= r.period_start_time
+    AND (j.delete_time IS NULL OR j.delete_time > r.period_start_time)
+WHERE r.period_start_time >= dateadd(day, -30, current_date())
+    AND r.run_type = 'JOB_RUN'
+GROUP BY j.name
 ORDER BY total_runs DESC
 LIMIT 15
 """).display()
@@ -289,8 +310,8 @@ print('   WHERE usage_date = current_date()')
 print('   Condition: dbus > 1000')
 print()
 print('2. Job Failure Alert — Notify when a job fails')
-print('   SELECT count(*) AS failures FROM system.lakeflow.job_runs')
-print('   WHERE result_state = FAILED AND start_time >= dateadd(hour, -1, now())')
+print("   SELECT count(*) AS failures FROM system.lakeflow.job_run_timeline")
+print("   WHERE result_state = 'FAILED' AND period_start_time >= dateadd(hour, -1, now())")
 print('   Condition: failures > 0')
 print()
 print('3. Data Quality Alert — Notify when null rate exceeds 5%')
@@ -304,4 +325,5 @@ print('       query={"query": "SELECT sum(usage_quantity) AS dbus FROM system.bi
 print('       options={"op": ">", "value": "1000", "muted": False})')
 
 # COMMAND ----------
+
 

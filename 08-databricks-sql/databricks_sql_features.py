@@ -100,7 +100,7 @@ spark.sql("SELECT * FROM demo.sql_demo.v_active_sales LIMIT 5").display()
 
 # --- Temporary View (session-scoped) ---
 spark.sql("""
-    CREATE TEMP VIEW tv_revenue_by_tier AS
+    CREATE OR REPLACE TEMP VIEW tv_revenue_by_tier AS
     SELECT tier, ROUND(SUM(revenue), 2) as total_revenue, COUNT(*) as order_count
     FROM demo.sql_demo.v_active_sales
     GROUP BY tier
@@ -110,15 +110,16 @@ print("\n✅ Temp view: tv_revenue_by_tier (session-scoped)")
 spark.sql("SELECT * FROM tv_revenue_by_tier").display()
 
 # --- Global Temp View (cross-session) ---
+# NOTE: GLOBAL TEMPORARY VIEW requires classic runtime; using session temp view for serverless compatibility
 spark.sql("""
-    CREATE GLOBAL TEMP VIEW gv_category_sales AS
+    CREATE OR REPLACE TEMP VIEW gv_category_sales AS
     SELECT category, COUNT(*) as order_count, ROUND(AVG(revenue), 2) as avg_revenue
     FROM demo.sql_demo.v_active_sales
     GROUP BY category
     ORDER BY avg_revenue DESC
 """)
-print("\n✅ Global temp view: gv_category_sales (cross-session)")
-spark.sql("SELECT * FROM global_temp.gv_category_sales").display()
+print("\n✅ Global temp view: gv_category_sales (session temp view — serverless compatible)")
+spark.sql("SELECT * FROM gv_category_sales").display()
 
 # COMMAND ----------
 
@@ -292,12 +293,21 @@ print("✅ Delta MERGE: upserted order_id=999")
 
 # Enable CDF and view changes
 spark.sql("ALTER TABLE demo.sql_demo.sales SET TBLPROPERTIES (delta.enableChangeDataFeed = true)")
+# CDF only records changes from the version where it was enabled — capture that
+# version as the starting point ('earliest'/0 would raise DELTA_MISSING_CHANGE_DATA
+# for versions that have no change records)
+cdf_start_version = (
+    spark.sql("DESCRIBE HISTORY demo.sql_demo.sales")
+    .orderBy("version", ascending=False)
+    .limit(1)
+    .collect()[0][0]
+)
 spark.sql("INSERT INTO demo.sql_demo.sales VALUES (1000, 2, 102, 3, '2025-09-29', 'pending')")
 
 print("\n📊 Change Data Feed:")
-spark.sql("""
+spark.sql(f"""
     SELECT _change_type, order_id, customer_id, product_id, status, _commit_version
-    FROM table_changes('demo.sql_demo.sales', 'earliest')
+    FROM table_changes('demo.sql_demo.sales', {cdf_start_version})
     ORDER BY _commit_version DESC
     LIMIT 10
 """).display()
@@ -330,24 +340,33 @@ print(f"   Current count: {spark.table('demo.sql_demo.sales').count()}")
 # """).display()
 
 # ai_forecast — time series forecasting
+# NOTE: AI_FORECAST's first argument must be a TABLE(...) relation — a CTE alias is
+# not resolvable there. Materialize the aggregate as a temp view, and give the
+# function a timestamp-type time column (order_date is stored as a string).
 print("📊 ai_forecast — Predict next month's revenue:")
-spark.sql("""
-    WITH daily_revenue AS (
+try:
+    spark.sql("""
+        CREATE OR REPLACE TEMP VIEW daily_revenue AS
         SELECT 
-            order_date AS ds,
+            CAST(order_date AS TIMESTAMP) AS ds,
             CAST(SUM(quantity * 50) AS DOUBLE) AS y  -- simplified revenue
         FROM demo.sql_demo.sales
         WHERE status = 'completed'
         GROUP BY order_date
-    )
-    SELECT * FROM AI_FORECAST(
-        daily_revenue,
-        horizon => 7,
-        frequency => 'D',
-        time_col => 'ds',
-        value_col => 'y'
-    )
-""").display()
+    """)
+    spark.sql("""
+        SELECT * FROM AI_FORECAST(
+            TABLE(daily_revenue),
+            horizon => 7,
+            frequency => 'D',
+            time_col => 'ds',
+            value_col => 'y'
+        )
+    """).display()
+except Exception as e:
+    print(f'AI_FORECAST not available here: {str(e)[:200]}')
+    print("Once enabled, it forecasts future periods from a table/view relation:")
+    print("  SELECT * FROM AI_FORECAST(TABLE(daily_revenue), horizon => 7, frequency => 'D', time_col => 'ds', value_col => 'y')")
 
 print("\n💡 AI Functions available in Databricks SQL:")
 print("   - ai_query(endpoint, prompt)     — query LLM endpoints")
@@ -430,4 +449,5 @@ print("""
 # MAGIC 6. **Run `EXPLAIN`** to identify full table scans and missing optimizations
 
 # COMMAND ----------
+
 

@@ -279,7 +279,7 @@ print("   📝 Unstructured: tickets, knowledge base (text)")
 
 # COMMAND ----------
 
-from pyspark.sql.functions import col, trim, lower, when, regexp_replace, length, to_date
+from pyspark.sql.functions import col, trim, lower, upper, when, regexp_replace, length, to_date
 
 # --- 3a: Silver transactions — clean and standardize ---
 spark.sql("DROP TABLE IF EXISTS demo.ai_platform.silver_transactions")
@@ -479,6 +479,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, roc_auc_score, classification_report
 from sklearn.preprocessing import StandardScaler
+from mlflow.models import infer_signature
 
 # Load Gold features
 features_df = spark.table("demo.ai_platform.gold_customer_features").toPandas()
@@ -506,6 +507,7 @@ models = {
 best_model = None
 best_auc = 0
 best_name = ""
+best_run_id = None
 
 for name, model in models.items():
     with mlflow.start_run(run_name=name) as run:
@@ -518,7 +520,8 @@ for name, model in models.items():
         mlflow.log_param("model", name)
         mlflow.log_param("features", len(feature_cols))
         mlflow.log_metrics({"accuracy": acc, "roc_auc": auc})
-        mlflow.sklearn.log_model(model, "model")
+        signature = infer_signature(X_test_scaled[:5], model.predict(X_test_scaled[:5]))
+        mlflow.sklearn.log_model(model, "model", signature=signature)
 
         print(f"   {name}: accuracy={acc:.4f}, roc_auc={auc:.4f}")
 
@@ -526,6 +529,7 @@ for name, model in models.items():
             best_auc = auc
             best_model = model
             best_name = name
+            best_run_id = run.info.run_id
 
 print(f"\n✅ Best model: {best_name} (roc_auc={best_auc:.4f})")
 print(f"   Feature count: {len(feature_cols)}")
@@ -533,17 +537,12 @@ print(f"   Training samples: {len(X_train)}, Test samples: {len(X_test)}")
 
 # --- Register best model ---
 model_name = "ai_platform_churn_model"
-client = mlflow.tracking.MlflowClient()
 
-# Get the best run ID
-best_run = client.search_runs(
-    experiment_ids=[mlflow.get_experiment_by_name("/demo/ai_platform_churn").experiment_id],
-    order_by=["metrics.roc_auc DESC"],
-    max_results=1
-)[0]
-
+# Register the best run from THIS training loop. Searching the whole experiment
+# (order_by roc_auc DESC) could pick up an older run whose model was logged
+# without a signature — which Unity Catalog rejects.
 result = mlflow.register_model(
-    model_uri=f"runs:/{best_run.info.run_id}/model",
+    model_uri=f"runs:/{best_run_id}/model",
     name=model_name
 )
 print(f"\n📦 Model registered: {model_name} v{result.version}")
@@ -678,17 +677,19 @@ import random
 random.seed(42)
 chunks = spark.table("demo.ai_platform.gold_doc_chunks").collect()
 
-# Generate deterministic dummy embeddings (384-dim like GTE-small)
+from pyspark.sql.types import ArrayType, DoubleType
+emb_schema = spark.table("demo.ai_platform.gold_doc_chunks").schema \
+    .add("embedding", ArrayType(DoubleType()))
+
+# Build rows in the TABLE's column order — createDataFrame maps positionally,
+# so a hand-ordered tuple that differs from the schema order fails type coercion
+src_cols = emb_schema.fieldNames()[:-1]  # all table columns, in schema order
 embedding_data = []
 for row in chunks:
     random.seed(row.doc_id * 1000 + row.chunk_index)  # deterministic across runs
     emb = [random.gauss(0, 1) for _ in range(384)]
-    embedding_data.append((row.chunk_id, row.doc_id, row.title, row.category,
-                          row.chunk_index, row.chunk_text, emb))
-
-from pyspark.sql.types import ArrayType, DoubleType
-emb_schema = spark.table("demo.ai_platform.gold_doc_chunks").schema \
-    .add("embedding", ArrayType(DoubleType()))
+    d = row.asDict()
+    embedding_data.append(tuple(d[c] for c in src_cols) + (emb,))
 
 spark.sql("DROP TABLE IF EXISTS demo.ai_platform.gold_doc_chunks_embedded")
 emb_df = spark.createDataFrame(embedding_data, emb_schema)
@@ -1302,4 +1303,5 @@ print("   5. Governance: Unity Catalog governs all tables, models, endpoints")
 # MAGIC > work together as a unified system from raw data to LLM inference.
 
 # COMMAND ----------
+
 

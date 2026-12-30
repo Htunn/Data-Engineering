@@ -30,23 +30,28 @@
 # COMMAND ----------
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.service import sharing
 
 w = WorkspaceClient()
 
 share_name = 'learning_delta_share'
 
-# Remove existing share if present
-try:
-    w.sharing.list_shares()
-    for s in w.sharing.list_shares().shares:
-        if s.name == share_name:
-            w.sharing.delete_share(share_name)
+# Remove existing share if present (idempotent re-run)
+for s in w.shares.list_shares():
+    if s.name == share_name:
+        try:
+            w.shares.delete(share_name)
             print(f'Removed existing share: {share_name}')
-except Exception:
-    pass
+        except Exception as e:
+            print(f'Note: could not delete existing share: {e}')
 
-# Create a new share
-w.sharing.create_share(name=share_name, comment='Learning demo — Delta Sharing')
+# Create a new share (tolerate already-exists on re-runs)
+try:
+    w.shares.create(name=share_name, comment='Learning demo — Delta Sharing')
+except Exception as e:
+    if 'already exists' not in str(e):
+        raise
+    print(f'Share {share_name} already exists — reusing it')
 print(f'Created share: {share_name}')
 
 # Add tables from the ops catalog (created in Module 01)
@@ -59,9 +64,12 @@ tables_to_share = [
 for t in tables_to_share:
     full_name = f'{t["catalog"]}.{t["schema"]}.{t["table"]}'
     try:
-        w.sharing.update_share(
+        w.shares.update(
             name=share_name,
-            add=[{'name': full_name, 'start_at': '2025-01-01T00:00:00Z'}],
+            updates=[sharing.SharedDataObjectUpdate(
+                action=sharing.SharedDataObjectUpdateAction.ADD,
+                data_object=sharing.SharedDataObject(name=full_name, data_object_type=sharing.SharedDataObjectDataObjectType.TABLE),
+            )],
         )
         print(f'  Added table: {full_name}')
     except Exception as e:
@@ -69,7 +77,7 @@ for t in tables_to_share:
 
 # List tables in the share
 print('\nTables in share:')
-for t in w.sharing.list_share_permissions(share_name).tables_to_add:
+for t in w.shares.get(share_name, include_shared_data=True).objects or []:
     print(f'  {t.name}')
 
 
@@ -88,35 +96,46 @@ recipient_name = 'learning_recipient'
 
 # Remove existing recipient
 try:
-    for r in w.sharing.list_recipients().recipients:
+    for r in w.recipients.list():
         if r.name == recipient_name:
-            w.sharing.delete_recipient(recipient_name)
+            w.recipients.delete(recipient_name)
             print(f'Removed existing recipient: {recipient_name}')
 except Exception:
     pass
 
 # Create an OPEN recipient (token-based, no Databricks account needed)
-recipient = w.sharing.create_recipient(
-    name=recipient_name,
-    sharing_code='learning-demo-2025',
-    comment='Learning demo recipient — open protocol',
-    ip_access_list={'allowed_ip_addresses': ['0.0.0.0/0']},
-)
-print(f'Created recipient: {recipient_name}')
-print(f'  Sharing code: learning-demo-2025')
-print(f'  Activation URL will be generated for OPEN recipients')
+# NOTE: requires External Delta Sharing enabled on the metastore; falls back to
+# a printed pattern when the workspace is not enabled for open-protocol sharing.
+try:
+    recipient = w.recipients.create(
+        name=recipient_name,
+        authentication_type=sharing.AuthenticationType.TOKEN,
+        sharing_code='learning-demo-2025',
+        comment='Learning demo recipient — open protocol',
+        ip_access_list=sharing.IpAccessList(allowed_ip_addresses=['0.0.0.0/0']),
+    )
+    print(f'Created recipient: {recipient_name}')
+    print(f'  Sharing code: learning-demo-2025')
+    print(f'  Activation URL will be generated for OPEN recipients')
 
-# Grant the recipient access to the share
-w.sharing.update_recipient_share_permissions(
-    name=recipient_name,
-    share=share_name,
-)
-print(f'\nGranted {recipient_name} access to {share_name}')
+    # Grant the recipient access to the share
+    w.shares.update_permissions(
+        name=share_name,
+        changes=[sharing.PermissionsChange(principal=recipient_name, add=['SELECT'])],
+    )
+    print(f'\nGranted {recipient_name} access to {share_name}')
 
-# List all recipients
-print('\nAll recipients:')
-for r in w.sharing.list_recipients().recipients:
-    print(f'  {r.name} (owner: {r.owner})')
+    # List all recipients
+    print('\nAll recipients:')
+    for r in w.recipients.list():
+        print(f'  {r.name} (owner: {r.owner})')
+except Exception as e:
+    print(f'Recipient creation not available in this workspace: {str(e)[:180]}')
+    print()
+    print('External Delta Sharing must be enabled on the metastore (metastore admin) to create OPEN recipients.')
+    print('Once enabled, this cell would run:')
+    print("  recipient = w.recipients.create(name=..., authentication_type=sharing.AuthenticationType.TOKEN, ...)")
+    print("  w.shares.update_permissions(name=share_name, changes=[sharing.PermissionsChange(principal=recipient_name, add=['SELECT'])])")
 
 
 # COMMAND ----------
@@ -177,27 +196,29 @@ print('   - Recipients see real-time data (no ETL pipelines needed)')
 
 # List all shares
 print('All Shares:')
-for s in w.sharing.list_shares().shares:
+for s in w.shares.list_shares():
     print(f'  {s.name} (owner: {s.owner}, created: {s.created_at})')
 
 # Show share permissions
 print(f'\nPermissions for {share_name}:')
 try:
-    perms = w.sharing.list_share_permissions(share_name)
-    print(f'  Recipients: {perms.recipients}')
+    perms = w.shares.share_permissions(share_name)
+    print(f'  Recipients: {perms.privilege_assignments}')
 except Exception as e:
     print(f'  {e}')
 
 # Revoke access (demo)
 print(f'\nTo revoke access:')
-print(f'  w.sharing.update_recipient_share_permissions(')
-print(f'      name="{recipient_name}", share="{share_name}", action="UNGRANT"')
+print(f'  w.shares.update_permissions(')
+print(f'      name="{share_name}",')
+print(f'      changes=[sharing.PermissionsChange(principal="{recipient_name}", remove=["SELECT"])],')
 print(f'  )')
 
 # Clean up (uncomment to remove demo resources)
-# w.sharing.delete_recipient(recipient_name)
-# w.sharing.delete_share(share_name)
+# w.recipients.delete(recipient_name)
+# w.shares.delete(share_name)
 # print('\nCleaned up demo resources')
 
 # COMMAND ----------
+
 

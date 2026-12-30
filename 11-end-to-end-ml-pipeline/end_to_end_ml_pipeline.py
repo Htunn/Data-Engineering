@@ -509,7 +509,10 @@ print(f"\n🏆 Final best run: {final_run_id} (ROC AUC: {final_score:.4f})")
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import seaborn as sns
+try:
+    import seaborn as sns
+except ImportError:
+    sns = None  # seaborn is not installed on serverless compute; fall back to matplotlib below
 
 # Load best model
 best_model = mlflow.sklearn.load_model(f"runs:/{final_run_id}/tuned_model")
@@ -527,8 +530,19 @@ print(classification_report(y_test, y_pred, target_names=['No Churn', 'Churn']))
 fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
 cm = confusion_matrix(y_test, y_pred)
-sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', ax=axes[0],
-            xticklabels=['No Churn', 'Churn'], yticklabels=['No Churn', 'Churn'])
+if sns is not None:
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', ax=axes[0],
+                xticklabels=['No Churn', 'Churn'], yticklabels=['No Churn', 'Churn'])
+else:
+    # matplotlib fallback for the confusion matrix (seaborn unavailable on serverless)
+    axes[0].imshow(cm, cmap='Blues')
+    _labels = ['No Churn', 'Churn']
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            axes[0].text(j, i, f"{cm[i, j]:d}", ha='center', va='center',
+                         color='white' if cm[i, j] > cm.max() / 2 else 'black')
+    axes[0].set_xticks([0, 1], _labels)
+    axes[0].set_yticks([0, 1], _labels)
 axes[0].set_title('Confusion Matrix')
 axes[0].set_xlabel('Predicted')
 axes[0].set_ylabel('Actual')
@@ -544,7 +558,10 @@ axes[1].set_title('ROC Curve')
 axes[1].legend()
 
 plt.tight_layout()
-plt.savefig('/tmp/evaluation.png', dpi=100)
+try:
+    plt.savefig('/tmp/evaluation.png', dpi=100)
+except OSError:
+    pass  # non-/Workspace local paths are blocked on serverless compute; plt.show() below still renders
 plt.show()
 
 print(f"\n✅ Final model evaluation complete")
@@ -911,4 +928,5 @@ print("   9. Serving            → Real-time endpoint via MLflow Deployments SD
 # MAGIC **Module 11 notebook updated to Databricks ML best practices.**
 
 # COMMAND ----------
+
 

@@ -133,7 +133,7 @@ import time
 
 # (b) Confirm the liquid clustering keys of the CLUSTER BY table
 print("Liquid clustering keys on demo.perf.orders:")
-spark.sql("DESCRIBE DETAIL demo.perf.orders").select("tableName", "clusteringColumns").display()
+spark.sql("DESCRIBE DETAIL demo.perf.orders").select("name", "clusteringColumns").display()
 
 # (c) Time the same selective filter on both layouts
 def timed_count(table, where):
@@ -229,7 +229,10 @@ for k in [
     "spark.sql.adaptive.autoBroadcastJoinThreshold",
     "spark.sql.shuffle.partitions",
 ]:
-    print(f"  {k} = {spark.conf.get(k, '<not set>')}")
+    try:
+        print(f"  {k} = {spark.conf.get(k, '<not set>')}")
+    except Exception:
+        print(f"  {k} = not available on serverless compute — AQE is always enabled there (built in)")
 
 # Enable explicitly for the demo (some confs are pinned on serverless — that's fine, AQE is on by default)
 for conf in ["spark.sql.adaptive.enabled", "spark.sql.adaptive.coalescePartitions.enabled"]:
@@ -272,9 +275,15 @@ import time
 from pyspark.sql import functions as F
 
 def segment_revenue(force_smj):
-    # Toggle the broadcast thresholds to control the join strategy (no hint used)
-    spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1" if force_smj else "10m")
-    spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1" if force_smj else "10m")
+    # Toggle the broadcast thresholds to control the join strategy (no hint used).
+    # On compute where these confs are pinned (e.g. serverless), the toggle is skipped
+    # and the planner keeps its default strategy — timings then reflect that default.
+    for k, v in [("spark.sql.autoBroadcastJoinThreshold", "-1" if force_smj else "10m"),
+                 ("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1" if force_smj else "10m")]:
+        try:
+            spark.conf.set(k, v)
+        except Exception:
+            print(f"  {k} pinned on this compute — join strategy left to the planner")
     start = time.perf_counter()
     joined = (
         spark.table("demo.perf.orders")
@@ -308,9 +317,12 @@ hinted = spark.table("demo.perf.orders").join(
 print("\nF.broadcast() hint forces the strategy regardless of thresholds:")
 hinted.explain()
 
-# Restore planner defaults for the rest of the notebook
-spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "10m")
-spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "10m")
+# Restore planner defaults for the rest of the notebook (if settable at all)
+for k in ["spark.sql.autoBroadcastJoinThreshold", "spark.sql.adaptive.autoBroadcastJoinThreshold"]:
+    try:
+        spark.conf.set(k, "10m")
+    except Exception:
+        pass
 
 # COMMAND ----------
 
@@ -361,8 +373,12 @@ def segment_orders(salted, skew_aqe):
     return time.perf_counter() - start, rows
 
 # Force sort-merge joins so ONLY the skew handling differs between runs
-spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
-spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")
+# (conf is pinned on some compute — e.g. serverless — where set() raises)
+for k, v in [("spark.sql.autoBroadcastJoinThreshold", "-1"), ("spark.sql.adaptive.autoBroadcastJoinThreshold", "-1")]:
+    try:
+        spark.conf.set(k, v)
+    except Exception:
+        print(f"  {k} pinned on this compute — using its default")
 
 skew_secs, skew_rows = segment_orders(salted=False, skew_aqe=False)
 salt_secs, salt_rows = segment_orders(salted=True, skew_aqe=False)
@@ -379,9 +395,12 @@ print(f"  manual salting ({N_SALTS} salts/key):    {salt_secs:.2f}s")
 print(f"  AQE skew join (automatic):       {aqe_secs:.2f}s")
 print(f"\n✅ Identical results from all three strategies: {aqe_rows}")
 
-# Restore planner defaults
-spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "10m")
-spark.conf.set("spark.sql.adaptive.autoBroadcastJoinThreshold", "10m")
+# Restore planner defaults (if they were settable at all)
+for k, v in [("spark.sql.autoBroadcastJoinThreshold", "10m"), ("spark.sql.adaptive.autoBroadcastJoinThreshold", "10m")]:
+    try:
+        spark.conf.set(k, v)
+    except Exception:
+        pass
 
 # COMMAND ----------
 
@@ -411,8 +430,10 @@ def timed(label, fn):
 
 def agg():
     return spark.sql("""
-        SELECT segment, count(*) AS orders, round(sum(amount), 2) AS revenue
-        FROM demo.perf.orders GROUP BY segment
+        SELECT c.segment, count(*) AS orders, round(sum(o.amount), 2) AS revenue
+        FROM demo.perf.orders o
+        JOIN demo.perf.customers c ON o.customer_id = c.customer_id
+        GROUP BY c.segment
     """).collect()
 
 print("Scans of demo.perf.orders before caching:")
@@ -420,26 +441,40 @@ timed("scan #1 (cold)", agg)
 timed("scan #2 (recomputed — nothing cached yet)", agg)
 
 # Cache the table — same as CACHE TABLE demo.perf.orders
-spark.catalog.cacheTable("demo.perf.orders")
-print(f"\nis_cached('demo.perf.orders') after cacheTable(): {spark.catalog.is_cached('demo.perf.orders')}")
-
-print("Scans after caching (served from memory, Delta storage skipped):")
-timed("scan #3 (cached)", agg)
-timed("scan #4 (cached)", agg)
+# (table-level caching is not supported on serverless compute)
+table_cached = False
+try:
+    spark.catalog.cacheTable("demo.perf.orders")
+    table_cached = True
+    print(f"\nis_cached('demo.perf.orders') after cacheTable(): {spark.catalog.is_cached('demo.perf.orders')}")
+    print("Scans after caching (served from memory, Delta storage skipped):")
+    timed("scan #3 (cached)", agg)
+    timed("scan #4 (cached)", agg)
+except Exception as e:
+    print(f"\nℹ️ cacheTable() not supported on this compute: {str(e).splitlines()[0]}")
+    print("   → On serverless, Delta's disk cache already de-repeats storage reads;")
+    print("     cache DataFrames you transform repeatedly (below) instead of raw tables.")
 
 # DataFrame-level caching with an explicit storage level
 from pyspark import StorageLevel
 
 df = spark.table("demo.perf.orders").where("amount > 400")
-df.persist(StorageLevel.MEMORY_AND_DISK)
-df.count()  # materializes the cache
-timed("filtered df (persisted)", lambda: df.count())
-df.unpersist()
+try:
+    df.persist(StorageLevel.MEMORY_AND_DISK)
+    df.count()  # materializes the cache
+    timed("filtered df (persisted)", lambda: df.count())
+    df.unpersist()
+except Exception as e:
+    print(f"ℹ️ persist() not supported on this compute: {str(e).splitlines()[0]}")
 
-# Release the table cache
-spark.catalog.uncacheTable("demo.perf.orders")
-print(f"\nis_cached after uncacheTable(): {spark.catalog.is_cached('demo.perf.orders')}")
-print("✅ Cache released — don't leave large tables cached on shared compute")
+# Release the table cache (if it was acquired)
+if table_cached:
+    try:
+        spark.catalog.uncacheTable("demo.perf.orders")
+        print(f"\nis_cached after uncacheTable(): {spark.catalog.is_cached('demo.perf.orders')}")
+    except Exception:
+        pass
+print("✅ Done — unpersist()/uncache when finished; don't leave large tables cached on shared compute")
 
 # COMMAND ----------
 
@@ -466,7 +501,10 @@ candidates = {
 
 detected = []
 for conf, meaning in candidates.items():
-    value = spark.conf.get(conf, None)
+    try:
+        value = spark.conf.get(conf, None)
+    except Exception:
+        value = None  # conf not exposed on this compute — treat as absent
     if value is not None:
         detected.append((conf, value))
         print(f"  {conf}")

@@ -40,11 +40,13 @@ spark.sql('CREATE SCHEMA IF NOT EXISTS demo.utils')
 spark.sql('CREATE VOLUME IF NOT EXISTS demo.utils.temp_files')
 
 # Write a file to a UC volume
-with open('/tmp/sample.txt', 'w') as f:
-    f.write('Hello from Databricks!\n')
-    f.write('Learning dbutils.fs operations.\n')
+# NOTE: local filesystem paths outside /Workspace are blocked on serverless compute; use /Workspace instead
+dbutils.fs.mkdirs('file:/Workspace/tmp')
+# Write via dbutils.fs (serverless-safe: Python open() writes to the container's
+# ephemeral filesystem, which dbutils.fs cannot see through the FUSE handler)
+dbutils.fs.put('file:/Workspace/tmp/sample.txt', 'Hello from Databricks!\nLearning dbutils.fs operations.\n', True)
 
-dbutils.fs.cp('file:/tmp/sample.txt', '/Volumes/demo/utils/temp_files/sample.txt')
+dbutils.fs.cp('file:/Workspace/tmp/sample.txt', '/Volumes/demo/utils/temp_files/sample.txt')
 print('Copied file to UC volume')
 
 # Read the file back
@@ -68,9 +70,10 @@ for item in dbutils.fs.ls('/Volumes/demo/utils/temp_files/'):
 # COMMAND ----------
 
 # Create widgets with defaults
+# NOTE: multiselect default must be a single choice; join selections with commas at read time
 dbutils.widgets.text('table_name', 'demo.bronze.customer_transactions', 'Table Name')
 dbutils.widgets.dropdown('environment', 'dev', ['dev', 'staging', 'prod'], 'Environment')
-dbutils.widgets.multiselect('columns', 'id,name', ['id', 'name', 'date', 'amount'], 'Columns')
+dbutils.widgets.multiselect('columns', 'id', ['id', 'name', 'date', 'amount'], 'Columns')
 
 # Read widget values
 table_name = dbutils.widgets.get('table_name')
@@ -256,4 +259,5 @@ for key in ['HOME', 'TMPDIR', 'PYTHONPATH']:
     print(f'  {key}: {val[:80]}')
 
 # COMMAND ----------
+
 

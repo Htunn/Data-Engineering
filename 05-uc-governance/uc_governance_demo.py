@@ -140,9 +140,9 @@ spark.sql("""
 
 print("\n🏷️ Column-level tags:")
 spark.sql("""
-    SELECT table_name, column_name, tag_name, tag_value
+    SELECT catalog_name, table_name, column_name, tag_name, tag_value
     FROM system.information_schema.column_tags
-    WHERE table_schema = 'governance' AND table_catalog = 'demo'
+    WHERE catalog_name = 'demo'
     ORDER BY column_name, tag_name
 """).display()
 
@@ -166,8 +166,9 @@ spark.sql("""
 """)
 
 # Apply row filter: only show orders for the user's region
+# (CREATE OR REPLACE so the module is safely re-runnable)
 spark.sql("""
-    CREATE FUNCTION demo.governance.orders_region_filter(region STRING)
+    CREATE OR REPLACE FUNCTION demo.governance.orders_region_filter(region STRING)
     RETURNS BOOLEAN
     RETURN region = demo.governance.get_user_region()
 """)
@@ -300,7 +301,7 @@ spark.sql("""
     SELECT 
         event_time,
         action_name,
-        event_type,
+        service_name,
         user_identity.email AS user,
         request_params.full_name_arg AS table_name,
         source_ip_address,
@@ -320,7 +321,7 @@ spark.sql("""
         source_column_name,
         target_column_name,
         entity_type
-    FROM system.access.table_lineage
+    FROM system.access.column_lineage
     WHERE source_table_catalog = 'demo'
     ORDER BY source_table_full_name
     LIMIT 20
@@ -352,4 +353,5 @@ spark.sql("""
 # MAGIC 6. **Monitor `system.access.audit`** — detect anomalous access patterns
 
 # COMMAND ----------
+
 

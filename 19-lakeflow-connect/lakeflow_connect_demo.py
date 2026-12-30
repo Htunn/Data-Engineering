@@ -36,8 +36,8 @@
 
 print('Lakeflow Connect Available Connectors:')
 print()
-print('| Category | Connector | Key Tables |")
-print('|----------|-----------|------------|")
+print('| Category | Connector | Key Tables |')
+print('|----------|-----------|------------|')
 print('| CRM | Salesforce | Account, Contact, Opportunity, Lead |')
 print('| CRM | HubSpot | Contacts, Deals, Companies |')
 print('| Advertising | Google Ads | Campaigns, Ad Groups, Ads |')
@@ -177,4 +177,5 @@ print('   - Data lands in Bronze layer Delta tables')
 print('   - Ready for downstream Silver/Gold processing')
 
 # COMMAND ----------
+
 

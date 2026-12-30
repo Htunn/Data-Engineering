@@ -214,7 +214,7 @@ for doc_id, title, snippet, score in similarities[:3]:
 # COMMAND ----------
 
 print("📋 Full RAG Pipeline (Python SDK):")
-print("""
+print('''
 from databricks.vector_search.client import VectorSearchClient
 import mlflow.deployments
 
@@ -254,7 +254,7 @@ response = client.predict(
 answer = response.choices[0].message.content
 print(f"Answer: {answer}")
 print(f"\nSources: {[r['title'] for r in results['data']['array']]}")
-""")
+''')
 
 # For demo, simulate the RAG answer
 print("✅ Simulated RAG Response:")
